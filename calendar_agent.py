@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""
+calendar_agent.py
+
+자연어/텍스트 일정 정보를 파싱해서 Google Calendar 이벤트로 변환하는 에이전트.
+
+기본 동작: DRY-RUN 모드
+- Google Calendar API를 실제로 호출하지 않고, 어떤 이벤트가 생성될지
+  콘솔에 출력만 합니다. OAuth 인증이 전혀 필요 없습니다.
+
+실제 등록 모드로 전환하려면:
+1. Google Cloud Console에서 OAuth 클라이언트(Desktop app) 생성 후
+   credentials.json 을 이 파일과 같은 폴더에 저장
+2. pip install -r requirements.txt
+3. python calendar_agent.py --live  실행 (최초 1회 브라우저 로그인 필요)
+
+색상 규칙(예시 기본값, 필요에 맞게 COLOR_RULES 수정):
+- 취미(책/미술/음악/콘서트/글쓰기/페스티벌/운동/팝업 체험 등) -> 초록색 (10)
+- 금전 관련 -> 빨간색 (11)
+- 취업/공부/프로젝트 관련 -> 진보라색 (3)
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Optional
+
+try:
+    import dateparser  # pip install dateparser
+    import dateparser.search
+except ImportError:
+    dateparser = None
+
+
+# ---------------------------------------------------------------------------
+# 1. 색상 규칙 (Google Calendar colorId 매핑)
+# ---------------------------------------------------------------------------
+
+GOOGLE_CALENDAR_COLORS = {
+    "1": "Lavender (연보라)",
+    "2": "Sage (연두)",
+    "3": "Grape (진보라)",
+    "4": "Flamingo (연분홍)",
+    "5": "Banana (노랑)",
+    "6": "Tangerine (주황)",
+    "7": "Peacock (청록)",
+    "8": "Graphite (회색)",
+    "9": "Blueberry (파랑)",
+    "10": "Basil (초록)",
+    "11": "Tomato (빨강)",
+}
+
+# 카테고리 -> (colorId, 매칭 키워드 목록)
+COLOR_RULES: list[tuple[str, str, list[str]]] = [
+    (
+        "취미",
+        "10",
+        [
+            "독서", "책", "전시", "미술", "음악", "콘서트", "공연", "글쓰기",
+            "페스티벌", "운동", "헬스", "요가", "팝업", "체험", "전시회",
+        ],
+    ),
+    (
+        "금전",
+        "11",
+        ["적금", "저축", "대출", "이자", "납부", "결제", "세금", "환급", "보험료", "월세", "카드값"],
+    ),
+    (
+        "취업/공부/프로젝트",
+        "3",
+        [
+            "면접", "코딩테스트", "채용", "취업", "이력서", "포트폴리오", "스터디",
+            "강의", "웨비나", "컨설팅", "세미나", "프로젝트", "과제", "시험", "자격증",
+        ],
+    ),
+]
+
+DEFAULT_COLOR_ID = "8"  # 분류 안 될 때: Graphite(회색)
+
+
+def classify_color(text: str) -> tuple[str, str]:
+    """텍스트에서 카테고리/색상을 추론. (category, colorId) 반환."""
+    for category, color_id, keywords in COLOR_RULES:
+        if any(kw in text for kw in keywords):
+            return category, color_id
+    return "미분류", DEFAULT_COLOR_ID
+
+
+# ---------------------------------------------------------------------------
+# 2. 이벤트 데이터 모델
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ParsedEvent:
+    summary: str
+    start: Optional[datetime]
+    end: Optional[datetime]
+    location: Optional[str] = None
+    description: str = ""
+    category: str = "미분류"
+    color_id: str = DEFAULT_COLOR_ID
+    raw_text: str = field(default="", repr=False)
+
+    def as_calendar_payload(self) -> dict:
+        """Google Calendar API events.insert 형식으로 변환."""
+        payload = {
+            "summary": self.summary,
+            "description": self.description,
+            "colorId": self.color_id,
+        }
+        if self.location:
+            payload["location"] = self.location
+        if self.start and self.end:
+            payload["start"] = {
+                "dateTime": self.start.isoformat(),
+                "timeZone": "Asia/Seoul",
+            }
+            payload["end"] = {
+                "dateTime": self.end.isoformat(),
+                "timeZone": "Asia/Seoul",
+            }
+        return payload
+
+
+# ---------------------------------------------------------------------------
+# 3. 파싱 로직 (규칙 기반, LLM 미사용 - 토큰 비용 0)
+# ---------------------------------------------------------------------------
+
+TIME_RANGE_RE = re.compile(
+    r"(\d{1,2})[:시](\d{2})?\s*(?:~|-|부터)\s*(\d{1,2})[:시](\d{2})?"
+)
+SINGLE_TIME_RE = re.compile(r"(\d{1,2})[:시](\d{2})?")
+DEFAULT_DURATION_MINUTES = 60
+
+
+def _extract_time_range(text: str, base_date: datetime) -> tuple[Optional[datetime], Optional[datetime]]:
+    m = TIME_RANGE_RE.search(text)
+    if m:
+        sh, sm, eh, em = m.groups()
+        start = base_date.replace(hour=int(sh), minute=int(sm or 0), second=0, microsecond=0)
+        end = base_date.replace(hour=int(eh), minute=int(em or 0), second=0, microsecond=0)
+        return start, end
+
+    m = SINGLE_TIME_RE.search(text)
+    if m:
+        h, mm = m.groups()
+        start = base_date.replace(hour=int(h), minute=int(mm or 0), second=0, microsecond=0)
+        end = start + timedelta(minutes=DEFAULT_DURATION_MINUTES)
+        return start, end
+
+    return None, None
+
+
+# "9월 21일", "9/21", "09-21" 처럼 명시적인 월/일 표현. dateparser보다 먼저 시도해서
+# "9월"만 잡고 "21일"을 날려버리는 오탐을 막는다.
+EXPLICIT_MD_RE = re.compile(r"(\d{1,2})\s*[월/\-]\s*(\d{1,2})\s*일?")
+
+
+def _extract_date(text: str, now: datetime) -> Optional[datetime]:
+    """날짜 표현을 추출. 1) 명시적 M/D 패턴 우선, 2) dateparser.search_dates fallback."""
+    m = EXPLICIT_MD_RE.search(text)
+    if m:
+        month, day = int(m.group(1)), int(m.group(2))
+        year = now.year
+        candidate = datetime(year, month, day)
+        # 이미 지난 날짜면 내년으로 간주 (PREFER_DATES_FROM=future와 동일한 취지)
+        if candidate.date() < now.date():
+            candidate = candidate.replace(year=year + 1)
+        return candidate
+
+    if dateparser is None:
+        return None
+
+    settings = {
+        "PREFER_DATES_FROM": "future",
+        "TIMEZONE": "Asia/Seoul",
+        "RETURN_AS_TIMEZONE_AWARE": False,
+        "RELATIVE_BASE": now,
+    }
+    results = dateparser.search.search_dates(text, languages=["ko"], settings=settings)
+    if not results:
+        return None
+    # 여러 후보가 있으면 가장 먼저 매칭된 표현을 사용
+    _, parsed = results[0]
+    return parsed
+
+
+LOCATION_RE = re.compile(r"(?:장소[:\s]*|위치[:\s]*|@)([^\s,.\n]{2,30})")
+
+
+def _extract_location(text: str) -> Optional[str]:
+    m = LOCATION_RE.search(text)
+    if m:
+        return m.group(1)
+    # "역삼역", "강남역" 처럼 '역'으로 끝나는 지명 + 뒤 단어(인근/근처)를 느슨하게 매칭
+    m2 = re.search(r"([가-힣]{2,10}역)\s*(인근|근처|앞)?", text)
+    if m2:
+        return m2.group(0).strip()
+    return None
+
+
+def _extract_title(text: str) -> str:
+    """가장 첫 줄 또는 첫 문장을 제목 후보로 사용 (단순 휴리스틱)."""
+    first_line = text.strip().splitlines()[0]
+    # 너무 길면 앞부분만 사용
+    title = first_line.strip()
+    if len(title) > 40:
+        title = title[:40] + "…"
+    return title or "(제목 미상)"
+
+
+def parse_event_text(text: str, now: Optional[datetime] = None) -> ParsedEvent:
+    """자연어/원문 텍스트 한 덩어리를 ParsedEvent로 변환."""
+    now = now or datetime.now()
+
+    base_date = _extract_date(text, now) or now
+    start, end = _extract_time_range(text, base_date)
+    location = _extract_location(text)
+    title = _extract_title(text)
+    category, color_id = classify_color(text)
+
+    return ParsedEvent(
+        summary=title,
+        start=start,
+        end=end,
+        location=location,
+        description=text.strip(),
+        category=category,
+        color_id=color_id,
+        raw_text=text,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. Google Calendar 호출부 (live 모드에서만 import/실행됨)
+# ---------------------------------------------------------------------------
+
+def create_event_live(event: ParsedEvent, calendar_id: str = "primary") -> dict:
+    """
+    실제 Google Calendar API로 이벤트를 생성합니다.
+    OAuth 인증이 필요합니다 (credentials.json + token.json).
+    """
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+    from google_auth_oauthlib.flow import InstalledAppFlow
+    from googleapiclient.discovery import build
+    import os
+
+    SCOPES = ["https://www.googleapis.com/auth/calendar.events"]
+    creds = None
+
+    if os.path.exists("token.json"):
+        creds = Credentials.from_authorized_user_file("token.json", SCOPES)
+
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            flow = InstalledAppFlow.from_client_secrets_file("credentials.json", SCOPES)
+            creds = flow.run_local_server(port=0)
+        with open("token.json", "w") as f:
+            f.write(creds.to_json())
+
+    service = build("calendar", "v3", credentials=creds)
+    body = event.as_calendar_payload()
+    created = service.events().insert(calendarId=calendar_id, body=body).execute()
+    return created
+
+
+# ---------------------------------------------------------------------------
+# 5. CLI
+# ---------------------------------------------------------------------------
+
+def print_dry_run(event: ParsedEvent) -> None:
+    print("=" * 60)
+    print("[DRY-RUN] 아래 내용으로 이벤트가 생성될 예정입니다 (실제 등록 안 됨)")
+    print("=" * 60)
+    print(f"제목        : {event.summary}")
+    print(f"카테고리    : {event.category}")
+    print(f"색상        : {GOOGLE_CALENDAR_COLORS.get(event.color_id, '알수없음')} (colorId={event.color_id})")
+    if event.start and event.end:
+        print(f"시작        : {event.start.isoformat()}")
+        print(f"종료        : {event.end.isoformat()}")
+    else:
+        print("시작/종료   : (파싱 실패 - 직접 확인 필요)")
+    print(f"장소        : {event.location or '(없음)'}")
+    print(f"설명(원문)  : {event.description[:80]}{'...' if len(event.description) > 80 else ''}")
+    print()
+    print("실제 Calendar API 요청 payload (live 모드에서 그대로 전송됨):")
+    import json
+    print(json.dumps(event.as_calendar_payload(), ensure_ascii=False, indent=2))
+    print("=" * 60)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="텍스트를 Google Calendar 이벤트로 변환")
+    parser.add_argument(
+        "text", nargs="?", help="일정 텍스트. 생략하면 예시 텍스트로 데모 실행"
+    )
+    parser.add_argument(
+        "--live", action="store_true",
+        help="실제 Google Calendar에 등록 (OAuth 인증 필요). 생략 시 dry-run만 수행",
+    )
+    parser.add_argument(
+        "--calendar-id", default="primary", help="등록할 캘린더 ID (기본: primary)"
+    )
+    args = parser.parse_args()
+
+    sample_texts = [
+        "다음주 화요일 오후 2시에 강남역 스타벅스에서 면접 있어요. 1시간 정도 예상됩니다.",
+        "9월 21일 16:00~18:00 원스톱 취업코칭 입문 웨비나 (온라인)",
+        "이번달 말 적금 만기 - 은행 방문 필요",
+    ]
+
+    texts = [args.text] if args.text else sample_texts
+
+    for t in texts:
+        event = parse_event_text(t)
+        print_dry_run(event)
+
+        if args.live:
+            print("[LIVE] Google Calendar에 실제로 등록합니다...")
+            try:
+                created = create_event_live(event, calendar_id=args.calendar_id)
+                print(f"[LIVE] 등록 완료: {created.get('htmlLink')}")
+            except ModuleNotFoundError as e:
+                print(f"[LIVE] 필요한 패키지가 없습니다: {e}")
+                print("       pip install -r requirements.txt 를 먼저 실행하세요.")
+                sys.exit(1)
+            except FileNotFoundError:
+                print("[LIVE] credentials.json 파일이 없습니다.")
+                print("       Google Cloud Console에서 OAuth 클라이언트를 만들고")
+                print("       credentials.json으로 저장한 뒤 다시 실행하세요.")
+                sys.exit(1)
+        print()
+
+
+if __name__ == "__main__":
+    main()

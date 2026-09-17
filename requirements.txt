@@ -1,0 +1,8 @@
+# dry-run(기본 모드)에는 dateparser만 필요합니다.
+dateparser>=1.2.0
+
+# --live 모드(실제 Google Calendar 등록)에만 필요한 패키지.
+# dry-run만 쓸 거라면 아래 세 줄은 설치하지 않아도 됩니다.
+google-api-python-client>=2.100.0
+google-auth-httplib2>=0.2.0
+google-auth-oauthlib>=1.2.0
