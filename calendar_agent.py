@@ -130,25 +130,66 @@ class ParsedEvent:
 # 3. 파싱 로직 (규칙 기반, LLM 미사용 - 토큰 비용 0)
 # ---------------------------------------------------------------------------
 
-TIME_RANGE_RE = re.compile(
-    r"(\d{1,2})[:시](\d{2})?\s*(?:~|-|부터)\s*(\d{1,2})[:시](\d{2})?"
-)
-SINGLE_TIME_RE = re.compile(r"(\d{1,2})[:시](\d{2})?")
+MERIDIEM = r"(오전|오후|아침|새벽|낮|저녁|밤)?\s*"
+CLOCK = r"(\d{1,2})(?::(\d{2})|시(?:\s*(\d{1,2})분|\s*(반))?)"
+TIME_RANGE_RE = re.compile(MERIDIEM + CLOCK + r"\s*(?:~|-|부터)\s*" + MERIDIEM + CLOCK)
+SINGLE_TIME_RE = re.compile(MERIDIEM + CLOCK)
 DEFAULT_DURATION_MINUTES = 60
+
+
+def _to_24h(hour: int, meridiem: Optional[str], colon: bool) -> int:
+    """오전/오후 표현을 24시간제로 변환.
+
+    표시가 없는 1~6시는 README 예시(3시 -> 15:00)처럼 오후로 본다.
+    14:00이나 03:00 같은 콜론 표기는 적힌 그대로 쓴다.
+    """
+    if meridiem in ("오후", "낮", "저녁", "밤"):
+        if meridiem == "밤" and hour == 12:
+            return 0
+        if meridiem == "낮" and hour == 11:
+            return 11
+        return hour + 12 if hour < 12 else hour
+    if meridiem in ("오전", "아침", "새벽"):
+        return 0 if hour == 12 else hour
+    if not colon and 1 <= hour <= 6:
+        return hour + 12
+    return hour
+
+
+def _minute(colon_min: Optional[str], word_min: Optional[str], half: Optional[str]) -> int:
+    return 30 if half else int(colon_min or word_min or 0)
 
 
 def _extract_time_range(text: str, base_date: datetime) -> tuple[Optional[datetime], Optional[datetime]]:
     m = TIME_RANGE_RE.search(text)
     if m:
-        sh, sm, eh, em = m.groups()
-        start = base_date.replace(hour=int(sh), minute=int(sm or 0), second=0, microsecond=0)
-        end = base_date.replace(hour=int(eh), minute=int(em or 0), second=0, microsecond=0)
+        m1, h1, c1, w1, f1, m2, h2, c2, w2, f2 = m.groups()
+        sh = _to_24h(int(h1), m1, bool(c1))
+        eh = _to_24h(int(h2), m2 or m1, bool(c2))
+        if sh > 23 or eh > 23:
+            return None, None
+        start = base_date.replace(hour=sh, minute=_minute(c1, w1, f1), second=0, microsecond=0)
+        end = base_date.replace(hour=eh, minute=_minute(c2, w2, f2), second=0, microsecond=0)
+        if end <= start:
+            if not m2 and m1 in ("저녁", "밤"):
+                # 밤 11시~1시: 끝 시간은 다음 날 새벽으로 본다
+                end = base_date.replace(
+                    hour=_to_24h(int(h2), "새벽", bool(c2)),
+                    minute=_minute(c2, w2, f2), second=0, microsecond=0,
+                ) + timedelta(days=1)
+            elif not m2 and not c2 and eh < 12:
+                end += timedelta(hours=12)
+            else:
+                end += timedelta(days=1)
         return start, end
 
     m = SINGLE_TIME_RE.search(text)
     if m:
-        h, mm = m.groups()
-        start = base_date.replace(hour=int(h), minute=int(mm or 0), second=0, microsecond=0)
+        mer, h, c, w, f = m.groups()
+        hour = _to_24h(int(h), mer, bool(c))
+        if hour > 23:
+            return None, None
+        start = base_date.replace(hour=hour, minute=_minute(c, w, f), second=0, microsecond=0)
         end = start + timedelta(minutes=DEFAULT_DURATION_MINUTES)
         return start, end
 
