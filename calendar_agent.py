@@ -70,6 +70,14 @@ COLOR_RULES: list[tuple[str, str, list[str]]] = [
         ["적금", "저축", "대출", "이자", "납부", "결제", "세금", "환급", "보험료", "월세", "카드값"],
     ),
     (
+        "병원/건강",
+        "7",
+        [
+            "치과", "병원", "진료", "검진", "건강검진", "한의원", "피부과", "안과",
+            "내과", "정형외과", "이비인후과", "약국", "예방접종", "물리치료",
+        ],
+    ),
+    (
         "취업/공부/프로젝트",
         "3",
         [
@@ -104,6 +112,7 @@ class ParsedEvent:
     category: str = "미분류"
     color_id: str = DEFAULT_COLOR_ID
     raw_text: str = field(default="", repr=False)
+    date_found: bool = True  # False면 날짜 표현을 못 읽어 오늘(지난 시각이면 내일)로 잡은 것
 
     def as_calendar_payload(self) -> dict:
         """Google Calendar API events.insert 형식으로 변환."""
@@ -213,8 +222,49 @@ WEEKDAY_RE = re.compile(r"(?:(이번\s*주|금주|다음\s*주|담주|차주|다
 WEEK_OFFSETS = {"이번주": 0, "금주": 0, "다음주": 1, "담주": 1, "차주": 1, "다다음주": 2}
 
 
+AFTER_RE = re.compile(r"(\d{1,3})\s*(일|주)\s*(?:뒤|후)")
+WEEKEND_RE = re.compile(r"(이번|다음|담|다다음)?\s*주말")
+WEEKEND_OFFSETS = {"이번": 0, "다음": 1, "담": 1, "다다음": 2}
+MONTH_DAY_RE = re.compile(r"(이번\s*달|이달|다음\s*달|담달|다다음\s*달)?\s*(?<!\d)(\d{1,2})\s*일(?!\s*(?:뒤|후))")
+DATE_HINT_RE = re.compile(r"\d+\s*(?:일|월|년)|달|주")
+MONTH_OFFSETS = {"이번달": 0, "이달": 0, "다음달": 1, "담달": 1, "다다음달": 2}
+
+
+def _month_day(year: int, month: int, day: int, add_months: int) -> Optional[datetime]:
+    total = month - 1 + add_months
+    try:
+        return datetime(year + total // 12, total % 12 + 1, day)
+    except ValueError:  # 2월 30일 같은 없는 날짜
+        return None
+
+
 def _extract_relative_date(text: str, now: datetime) -> Optional[datetime]:
     today = datetime(now.year, now.month, now.day)
+
+    # 3일 뒤, 2주 후
+    m = AFTER_RE.search(text)
+    if m:
+        n, unit = int(m.group(1)), m.group(2)
+        return today + (timedelta(weeks=n) if unit == "주" else timedelta(days=n))
+
+    # 주말, 다음 주말 = 그 주 토요일 (일요일에 쓴 주말은 오늘)
+    m = WEEKEND_RE.search(text)
+    if m:
+        monday = today - timedelta(days=today.weekday())
+        saturday = monday + timedelta(weeks=WEEKEND_OFFSETS.get(m.group(1), 0), days=5)
+        return max(saturday, today) if not m.group(1) else saturday
+
+    # 15일, 다음달 3일 (월 표시 없는 15일이 이미 지났으면 다음 달)
+    m = MONTH_DAY_RE.search(text)
+    if m:
+        month_word, day = m.group(1), int(m.group(2))
+        if month_word:
+            return _month_day(today.year, today.month, day, MONTH_OFFSETS[re.sub(r"\s", "", month_word)])
+        candidate = _month_day(today.year, today.month, day, 0)
+        if candidate is None or candidate < today:
+            candidate = _month_day(today.year, today.month, day, 1)
+        return candidate
+
     m = WEEKDAY_RE.search(text)
     if m:
         week_word, day_char = m.groups()
@@ -238,10 +288,13 @@ def _extract_date(text: str, now: datetime) -> Optional[datetime]:
     if m:
         month, day = int(m.group(1)), int(m.group(2))
         year = now.year
-        candidate = datetime(year, month, day)
-        # 이미 지난 날짜면 내년으로 간주 (PREFER_DATES_FROM=future와 동일한 취지)
-        if candidate.date() < now.date():
-            candidate = candidate.replace(year=year + 1)
+        try:
+            candidate = datetime(year, month, day)
+            # 이미 지난 날짜면 내년으로 간주 (PREFER_DATES_FROM=future와 동일한 취지)
+            if candidate.date() < now.date():
+                candidate = candidate.replace(year=year + 1)
+        except ValueError:  # 2월 30일, 13월 같은 없는 날짜는 경고로 넘긴다
+            return None
         return candidate
 
     relative = _extract_relative_date(text, now)
@@ -316,6 +369,8 @@ def parse_event_text(text: str, now: Optional[datetime] = None) -> ParsedEvent:
         category=category,
         color_id=color_id,
         raw_text=text,
+        # 날짜처럼 보이는 표현이 있는데 못 읽은 경우만 경고 (시간만 쓴 문장은 정상)
+        date_found=date is not None or not DATE_HINT_RE.search(text),
     )
 
 
@@ -372,6 +427,8 @@ def print_dry_run(event: ParsedEvent) -> None:
     else:
         print("시작/종료   : (파싱 실패 - 직접 확인 필요)")
     print(f"장소        : {event.location or '(없음)'}")
+    if event.start and not event.date_found:
+        print("주의        : 날짜 표현을 읽지 못해 오늘(지난 시각이면 내일)로 잡음. 날짜 확인 필요")
     print(f"설명(원문)  : {event.description[:80]}{'...' if len(event.description) > 80 else ''}")
     print()
     print("실제 Calendar API 요청 payload (live 모드에서 그대로 전송됨):")
