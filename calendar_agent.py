@@ -225,8 +225,10 @@ WEEK_OFFSETS = {"이번주": 0, "금주": 0, "다음주": 1, "담주": 1, "차�
 AFTER_RE = re.compile(r"(\d{1,3})\s*(일|주)\s*(?:뒤|후)")
 WEEKEND_RE = re.compile(r"(이번|다음|담|다다음)?\s*주말")
 WEEKEND_OFFSETS = {"이번": 0, "다음": 1, "담": 1, "다다음": 2}
-MONTH_DAY_RE = re.compile(r"(이번\s*달|이달|다음\s*달|담달|다다음\s*달)?\s*(?<!\d)(\d{1,2})\s*일(?!\s*(?:뒤|후))")
-DATE_HINT_RE = re.compile(r"\d+\s*(?:일|월|년)|달|주")
+# 3일간, 7일 이내, 5일 동안처럼 기간이나 기한을 뜻하는 숫자+일은 날짜로 읽지 않는다
+NOT_A_DATE = r"(?!\s*(?:뒤|후|전|간|동안|이내|안에|내|째|치|마다|씩))"
+MONTH_DAY_RE = re.compile(r"(이번\s*달|이달|다음\s*달|담달|다다음\s*달)?\s*(?<!\d)(\d{1,2})\s*일" + NOT_A_DATE)
+DATE_HINT_RE = re.compile(r"\d+\s*일" + NOT_A_DATE + r"|\d+\s*(?:월|년)|달|주")
 MONTH_OFFSETS = {"이번달": 0, "이달": 0, "다음달": 1, "담달": 1, "다다음달": 2}
 
 
@@ -254,16 +256,11 @@ def _extract_relative_date(text: str, now: datetime) -> Optional[datetime]:
         saturday = monday + timedelta(weeks=WEEKEND_OFFSETS.get(m.group(1), 0), days=5)
         return max(saturday, today) if not m.group(1) else saturday
 
-    # 15일, 다음달 3일 (월 표시 없는 15일이 이미 지났으면 다음 달)
+    # 다음달 3일처럼 달을 밝힌 날짜는 요일이나 내일보다 먼저 쓴다
     m = MONTH_DAY_RE.search(text)
-    if m:
-        month_word, day = m.group(1), int(m.group(2))
-        if month_word:
-            return _month_day(today.year, today.month, day, MONTH_OFFSETS[re.sub(r"\s", "", month_word)])
-        candidate = _month_day(today.year, today.month, day, 0)
-        if candidate is None or candidate < today:
-            candidate = _month_day(today.year, today.month, day, 1)
-        return candidate
+    if m and m.group(1):
+        return _month_day(today.year, today.month, int(m.group(2)),
+                          MONTH_OFFSETS[re.sub(r"\s", "", m.group(1))])
 
     m = WEEKDAY_RE.search(text)
     if m:
@@ -279,6 +276,15 @@ def _extract_relative_date(text: str, now: datetime) -> Optional[datetime]:
     m = RELATIVE_DAY_RE.search(text)
     if m:
         return today + timedelta(days=RELATIVE_DAY_OFFSETS[m.group(1)])
+
+    # 15일처럼 달 없이 일만 쓴 날짜는 요일, 내일이 없을 때만 (이미 지났으면 다음 달)
+    m = MONTH_DAY_RE.search(text)
+    if m:
+        day = int(m.group(2))
+        candidate = _month_day(today.year, today.month, day, 0)
+        if candidate is None or candidate < today:
+            candidate = _month_day(today.year, today.month, day, 1)
+        return candidate
     return None
 
 
