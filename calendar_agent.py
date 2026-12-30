@@ -134,6 +134,7 @@ MERIDIEM = r"(오전|오후|아침|새벽|낮|저녁|밤)?\s*"
 CLOCK = r"(\d{1,2})(?::(\d{2})|시(?:\s*(\d{1,2})분|\s*(반))?)"
 TIME_RANGE_RE = re.compile(MERIDIEM + CLOCK + r"\s*(?:~|-|부터)\s*" + MERIDIEM + CLOCK)
 SINGLE_TIME_RE = re.compile(MERIDIEM + CLOCK)
+TIME_ONLY_RE = re.compile(MERIDIEM + CLOCK + r"(?:\s*(?:~|-|부터)\s*" + MERIDIEM + CLOCK + r")?")
 DEFAULT_DURATION_MINUTES = 60
 
 
@@ -171,8 +172,8 @@ def _extract_time_range(text: str, base_date: datetime) -> tuple[Optional[dateti
         start = base_date.replace(hour=sh, minute=_minute(c1, w1, f1), second=0, microsecond=0)
         end = base_date.replace(hour=eh, minute=_minute(c2, w2, f2), second=0, microsecond=0)
         if end <= start:
-            if not m2 and m1 in ("저녁", "밤"):
-                # 밤 11시~1시: 끝 시간은 다음 날 새벽으로 본다
+            if not m2 and sh >= 12:
+                # 밤 11시~1시, 오후 11시~1시: 끝 시간은 다음 날 새벽으로 본다
                 end = base_date.replace(
                     hour=_to_24h(int(h2), "새벽", bool(c2)),
                     minute=_minute(c2, w2, f2), second=0, microsecond=0,
@@ -190,6 +191,9 @@ def _extract_time_range(text: str, base_date: datetime) -> tuple[Optional[dateti
         if hour > 23:
             return None, None
         start = base_date.replace(hour=hour, minute=_minute(c, w, f), second=0, microsecond=0)
+        if mer == "밤" and int(h) == 12:
+            # 밤 12시 = 그날 밤이 끝나는 자정, 즉 다음 날 00:00
+            start += timedelta(days=1)
         end = start + timedelta(minutes=DEFAULT_DURATION_MINUTES)
         return start, end
 
@@ -199,6 +203,33 @@ def _extract_time_range(text: str, base_date: datetime) -> tuple[Optional[dateti
 # "9월 21일", "9/21", "09-21" 처럼 명시적인 월/일 표현. dateparser보다 먼저 시도해서
 # "9월"만 잡고 "21일"을 날려버리는 오탐을 막는다.
 EXPLICIT_MD_RE = re.compile(r"(\d{1,2})\s*[월/\-]\s*(\d{1,2})\s*일?")
+
+# "오늘/내일/모레", "이번주/다음주/다다음주 금요일", "금요일" 같은 상대 날짜.
+# dateparser는 한국어 "다음주", "모레"를 무시하거나 잘못 읽어서 규칙으로 먼저 처리한다.
+RELATIVE_DAY_OFFSETS = {"오늘": 0, "내일": 1, "모레": 2, "내일모레": 2, "글피": 3}
+RELATIVE_DAY_RE = re.compile(r"(내일모레|오늘|내일|모레|글피)")
+WEEKDAYS = "월화수목금토일"
+WEEKDAY_RE = re.compile(r"(?:(이번\s*주|금주|다음\s*주|담주|차주|다다음\s*주)\s*)?([월화수목금토일])요일")
+WEEK_OFFSETS = {"이번주": 0, "금주": 0, "다음주": 1, "담주": 1, "차주": 1, "다다음주": 2}
+
+
+def _extract_relative_date(text: str, now: datetime) -> Optional[datetime]:
+    today = datetime(now.year, now.month, now.day)
+    m = WEEKDAY_RE.search(text)
+    if m:
+        week_word, day_char = m.groups()
+        target = WEEKDAYS.index(day_char)
+        if week_word:
+            # 주는 월요일에 시작: 다음주 금요일 = 다음 주 월요일 + 4일
+            monday = today - timedelta(days=today.weekday())
+            weeks = WEEK_OFFSETS[re.sub(r"\s", "", week_word)]
+            return monday + timedelta(weeks=weeks, days=target)
+        # 주 표시 없이 요일만 있으면 오늘을 포함해 가장 가까운 그 요일
+        return today + timedelta(days=(target - today.weekday()) % 7)
+    m = RELATIVE_DAY_RE.search(text)
+    if m:
+        return today + timedelta(days=RELATIVE_DAY_OFFSETS[m.group(1)])
+    return None
 
 
 def _extract_date(text: str, now: datetime) -> Optional[datetime]:
@@ -213,6 +244,10 @@ def _extract_date(text: str, now: datetime) -> Optional[datetime]:
             candidate = candidate.replace(year=year + 1)
         return candidate
 
+    relative = _extract_relative_date(text, now)
+    if relative:
+        return relative
+
     if dateparser is None:
         return None
 
@@ -223,10 +258,14 @@ def _extract_date(text: str, now: datetime) -> Optional[datetime]:
         "RELATIVE_BASE": now,
     }
     results = dateparser.search.search_dates(text, languages=["ko"], settings=settings)
-    if not results:
+    # "3시", "오전 10시 반"처럼 시간만 있는 매칭은 버린다. dateparser는 오전/오후를
+    # 무시하고 지난 시간을 내일로 넘겨서, 오전 10시에 "3시"를 내일로 잡는 오류가 난다.
+    # 시간만 있으면 parse_event_text에서 오늘 기준으로 처리한다.
+    dated = [(s, d) for s, d in (results or []) if not TIME_ONLY_RE.fullmatch(s.strip())]
+    if not dated:
         return None
     # 여러 후보가 있으면 가장 먼저 매칭된 표현을 사용
-    _, parsed = results[0]
+    _, parsed = dated[0]
     return parsed
 
 
@@ -258,8 +297,12 @@ def parse_event_text(text: str, now: Optional[datetime] = None) -> ParsedEvent:
     """자연어/원문 텍스트 한 덩어리를 ParsedEvent로 변환."""
     now = now or datetime.now()
 
-    base_date = _extract_date(text, now) or now
-    start, end = _extract_time_range(text, base_date)
+    date = _extract_date(text, now)
+    start, end = _extract_time_range(text, date or now)
+    if date is None and start and start < now:
+        # 날짜 없이 이미 지난 시각만 적었으면 다음 날 일정으로 본다
+        start += timedelta(days=1)
+        end += timedelta(days=1)
     location = _extract_location(text)
     title = _extract_title(text)
     category, color_id = classify_color(text)
